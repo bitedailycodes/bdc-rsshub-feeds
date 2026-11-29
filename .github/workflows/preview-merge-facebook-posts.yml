@@ -1,0 +1,91 @@
+name: PREVIEW Merge Facebook PAGE POSTS (no publishing)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-page-posts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Start temporary RSSHub
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name rsshub -p 1200:1200 -e REQUEST_MAX_RESPONSE_SIZE=33554432 diygod/rsshub:latest
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 3 http://localhost:1200/ >/dev/null; then ready=1; break; fi
+            sleep 4
+          done
+          test "$ready" = 1
+      - name: Read official Facebook PAGE posts (NOT Reels)
+        shell: bash
+        run: |
+          mkdir -p probe
+          for key in merge-county merge-fables; do
+            case "$key" in
+              merge-county) page=MergeCounty ;;
+              merge-fables) page=MergeFables ;;
+            esac
+            echo "Fetching official page posts for $key ($page)"
+            if curl -fsSL --retry 2 --retry-delay 4 --max-time 100 \
+              "http://localhost:1200/facebook/page/${page}" -o "probe/${key}.xml"; then
+              echo "FETCH PASS: $key"
+            else
+              rm -f "probe/${key}.xml"
+              echo "FETCH FAILED: $key (RSSHub may be blocked or page ID may be required)"
+            fi
+          done
+      - name: Audit recent OneLinks without posting anything
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import email.utils
+          import html
+          import re
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          config = {'merge-county': 'mergetown.onelink.me', 'merge-fables':'mergemyth.onelink.me'}
+          now = datetime.now(timezone.utc)
+          cutoff = now-timedelta(days=30)
+          for game, domain in config.items():
+              f = Path('probe') / (game + '.xml')
+              if not f.exists():
+                  print('AUDIT '+game+': source fetch unavailable, zero assumptions')
+                  continue
+              try:
+                  root = ET.parse(f).getroot()
+              except ET.ParseError as e:
+                  print('AUDIT '+game+': invalid RSS XML: '+str(e)); continue
+              items = root.findall('./channel/item')
+              print(f'AUDIT {game}: items={len(items)}, cutoff={cutoff.date()}')
+              recent_items, recent_with_links, all_with_links = 0, 0, 0
+              latest = None
+              for it in items:
+                  ds=(it.findtext('pubDate') or '').strip()
+                  try:
+                      stamp=email.utils.parsedate_to_datetime(ds)
+                      if stamp.tzinfo is None: stamp=stamp.replace(tzinfo=timezone.utc)
+                      stamp=stamp.astimezone(timezone.utc)
+                  except Exception: continue
+                  latest=max(latest,stamp) if latest else stamp
+                  post_url=(it.findtext('link') or '').strip()
+                  blob=' '.join(it.itertext())
+                  for _ in range(3): blob=html.unescape(blob)
+                  urls=set(re.findall(r'https://'+re.escape(domain)+r'/[A-Za-z0-9_-]{3,36}/[A-Za-z0-9_-]{3,110}',blob,re.I))
+                  if urls: all_with_links += 1
+                  if stamp >= cutoff and stamp <= now:
+                      recent_items += 1
+                      if urls:
+                          recent_with_links += 1
+                          for url in sorted(urls)[:3]:
+                              print(f'NEW-CANDIDATE {game}: {stamp.isoformat()} {url} | source={post_url}')
+              print(f'RESULT {game}: latest_post={latest.isoformat() if latest else "unknown"}, recent_posts_30d={recent_items}, recent_posts_with_reward_links={recent_with_links}, older_posts_with_reward_links={all_with_links-recent_with_links}')
+          print('READ ONLY: no GitHub Pages deployment, no Blogger edits, no triggers, no alerts')
+          PY
