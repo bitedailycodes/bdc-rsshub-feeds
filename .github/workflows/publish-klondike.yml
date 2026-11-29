@@ -1,23 +1,22 @@
+# AFTER successful test-merge-rss: REPLACE the existing publish-klondike.yml.
+# Do not create a second Pages deployment workflow. The currently live Klondike
+# builder stays intact, and this extends its Pages site with two optional feeds.
 name: Publish Klondike RSS
-
 on:
   workflow_dispatch:
   schedule:
     - cron: '17,47 * * * *'
-
 permissions:
   contents: read
   pages: write
   id-token: write
-
 concurrency:
   group: klondike-pages
   cancel-in-progress: false
-
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
@@ -25,22 +24,36 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start temporary RSSHub
         run: |
-          docker run -d --name rsshub -p 1200:1200 \
-            -e REQUEST_MAX_RESPONSE_SIZE=33554432 \
-            diygod/rsshub:latest
+          docker run -d --name rsshub -p 1200:1200 -e REQUEST_MAX_RESPONSE_SIZE=33554432 diygod/rsshub:latest
           ready=0
           for i in $(seq 1 30); do
             if curl -fsS --max-time 3 http://localhost:1200/ >/dev/null; then ready=1; break; fi
             sleep 4
           done
           test "$ready" = 1
-      - name: Fetch official Facebook Reels RSS
+      - name: Fetch Klondike official Facebook Reels (required)
         run: |
           curl -fsSL --retry 2 --retry-delay 4 --max-time 100 \
-            http://localhost:1200/facebook/reels/KlondikeAdventuresGame \
-            -o reels.xml
-      - name: Validate gift URLs and build minimal RSS
+            http://localhost:1200/facebook/reels/KlondikeAdventuresGame -o reels.xml
+      - name: Validate original Klondike RSS (unchanged)
         run: python3 scripts/build_klondike_feed.py reels.xml
+      - name: Preserve last good Merge feeds (with original build dates)
+        run: |
+          for name in merge-county merge-fables; do
+            curl -fsSL --max-time 20 "https://bitedailycodes.github.io/bdc-rsshub-feeds/${name}.xml" -o "site/${name}.xml" || rm -f "site/${name}.xml"
+          done
+      - name: Fetch Merge Facebook Reels (optional, safe failure)
+        run: |
+          mkdir -p feeds
+          for name in merge-county merge-fables; do
+            case "$name" in
+              merge-county) page=MergeCounty ;;
+              merge-fables) page=MergeFables ;;
+            esac
+            curl -fsSL --retry 2 --retry-delay 4 --max-time 100 "http://localhost:1200/facebook/reels/${page}" -o "feeds/${name}.xml" || rm -f "feeds/${name}.xml"
+          done
+      - name: Build validated Merge RSS (fail closed per game)
+        run: python3 scripts/build_merge_feeds.py --partial
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:
