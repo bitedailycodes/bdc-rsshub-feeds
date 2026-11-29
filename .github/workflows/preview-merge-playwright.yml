@@ -1,0 +1,125 @@
+name: PREVIEW Merge Facebook Playwright (read-only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-public-posts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install public browser test tools
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.58.0
+          python -m playwright install --with-deps chromium
+      - name: Inspect public Facebook pages safely (no publication)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import asyncio, json, re
+          from datetime import datetime, timezone
+          from urllib.parse import urlsplit
+          from playwright.async_api import async_playwright
+
+          # Only public page/post views. No sign-in, cookies, proxies, challenges,
+          # stealth patches, comment scraping, collection of user information,
+          # or any write operation.
+          GAMES = {
+              'merge-county': {
+                  'page': 'MergeCounty', 'host': 'mergetown.onelink.me', 'campaign': 'MBXW',
+                  'known': [
+                      ('2026-11-27', '2qt1izbb', 'pfbid02YL3PauevojkwdUSv7kgLUb8qtXWv63RTc6MXFZywMSViivPGfyA7RCu5b212pwrXl'),
+                      ('2026-11-25', 'decq8nbt', 'pfbid02SzDL1B7QrxHjCNfRs6nW3sPxZinaPE8uEkQRXhKRmA2LLWDun6QX11Xoq1Bt6dNJl'),
+                  ]
+              },
+              'merge-fables': {
+                  'page': 'MergeFables', 'host': 'mergemyth.onelink.me', 'campaign': 'JgdG',
+                  'known': [
+                      ('2026-11-27', 'o8yd50xv', 'pfbid0tTia14BQND4HLd7TMeY633QSJrPYf3iEsLL89KKsyAcVPC2Ex2h5174vCtQHY9aml'),
+                      ('2026-11-25', '2jb3l8fb', 'pfbid025TWDadqE3SAdsHFi83mK1HuqegLBeFqWmf399wphcJoQfFvVp4DeXF5ft7tonB3zl'),
+                  ]
+              }
+          }
+          URL_RE = re.compile(r'https://(?:www\.)?facebook\.com/(?:[^/]+/posts/)?(pfbid[A-Za-z0-9]+)')
+          DATE_RE = re.compile(r'^20\d\d-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?)?$')
+
+          async def probe(page, game, label, url, cfg, expected_token=None, expected_post_id=None):
+              try:
+                  response = await page.goto(url, wait_until='domcontentloaded', timeout=35000)
+                  await page.wait_for_timeout(3000)
+                  status = response.status if response else 0
+                  final_url = page.url
+                  # Collect public first-party DOM only. Avoid comments and personalized data.
+                  data = await page.evaluate('''(cfg) => {
+                    const metas = {};
+                    for (const el of document.querySelectorAll('meta[property],meta[name]')) {
+                      const k = el.getAttribute('property') || el.getAttribute('name');
+                      if (['og:url','og:description','article:published_time','article:modified_time','datePublished'].includes(k)) metas[k] = el.getAttribute('content') || '';
+                    }
+                    const target = cfg.host.toLowerCase();
+                    const anchors = Array.from(document.querySelectorAll('a[href]'));
+                    const rewards = anchors.filter(a => { try { return new URL(a.href).hostname.toLowerCase() === target } catch { return false } });
+                    // Record metadata for closest plausible *post* container, not page-global matches.
+                    const scoped = rewards.slice(0,30).map(a => {
+                      const post = a.closest('[role="article"], article, [data-pagelet*="FeedUnit"], [data-pagelet*="TimelineFeed"]');
+                      const datetime = post?.querySelector('time[datetime]')?.getAttribute('datetime') || '';
+                      const link = post ? Array.from(post.querySelectorAll('a[href]')).find(x => /\\/posts\\/|\\/permalink\\//.test(x.href))?.href || '' : '';
+                      return {url:a.href, has_post_container:!!post, post_url:link, date_time:datetime};
+                    });
+                    const postAnchors = anchors.map(a => a.href).filter(h => /\\/posts\\/pfbid|\\/permalink\\//.test(h)).slice(0,35);
+                    const timestamps = Array.from(document.querySelectorAll('time[datetime]')).map(x => x.getAttribute('datetime')).filter(Boolean).slice(0,12);
+                    return {metas, scoped, postAnchors, timestamps, bodyLength:document.body?.innerText.length || 0};
+                  }''', cfg)
+                  # No source HTML or user data is stored.
+                  target = re.compile(r'https://'+re.escape(cfg['host'])+'/'+re.escape(cfg['campaign'])+r'/([A-Za-z0-9_-]{3,110})', re.I)
+                  og_tokens = sorted(set(target.findall(data['metas'].get('og:description',''))))
+                  linked_tokens = sorted(set(t for x in data['scoped'] for t in target.findall(x['url'])))
+                  paired = []
+                  for x in data['scoped']:
+                      ts, post_url = x.get('date_time',''), x.get('post_url','')
+                      found = target.findall(x['url'])
+                      if not(found and x['has_post_container'] and DATE_RE.fullmatch(ts) and post_url):
+                          continue
+                      pair_id = URL_RE.search(post_url)
+                      if pair_id:
+                          paired.append({'token':found[0].lower(), 'post_id':pair_id.group(1), 'timestamp':ts})
+                  # Strict: do not count tokens in unrelated recommendations, sidebars, scripts, or comments.
+                  pids = sorted(set(URL_RE.findall('\n'.join(data['postAnchors']))))
+                  login = any(s in urlsplit(final_url).path.lower() for s in ('/login','/checkpoint','/recover'))
+                  result = {
+                      'http':status, 'login':login, 'body_text_chars':data['bodyLength'], 'og_tokens':og_tokens[:8],
+                      'anchor_reward_tokens':linked_tokens[:12], 'post_permalink_anchor_ids':len(pids),
+                      'timestamp_count':len(data['timestamps']), 'strict_post_reward_pairs':paired[:8],
+                  }
+                  if expected_token:
+                      result['expected_token_in_og'] = expected_token.lower() in [x.lower() for x in og_tokens]
+                      result['expected_token_in_reward_anchors'] = expected_token.lower() in [x.lower() for x in linked_tokens]
+                      result['expected_post_id_in_anchor'] = expected_post_id in pids
+                  print('BROWSER_AUDIT',game,label,json.dumps(result,sort_keys=True),flush=True)
+                  return result
+              except Exception as exc:
+                  print('BROWSER_ERROR',game,label,type(exc).__name__,str(exc)[:160],flush=True)
+                  return None
+
+          async def main():
+              async with async_playwright() as pw:
+                  browser = await pw.chromium.launch(headless=True, args=['--no-sandbox'])
+                  context = await browser.new_context(locale='en-US', timezone_id='UTC')
+                  for game,cfg in GAMES.items():
+                      page = await context.new_page()
+                      print('GAME',game,flush=True)
+                      await probe(page,game,'PAGE_POST_LIST',f'https://www.facebook.com/{cfg["page"]}/posts/',cfg)
+                      await probe(page,game,'PAGE_TIMELINE',f'https://www.facebook.com/{cfg["page"]}/',cfg)
+                      for day,token,post_id in cfg['known']:
+                          url=f'https://www.facebook.com/{cfg["page"]}/posts/{post_id}'
+                          await probe(page,game,'KNOWN_'+day,url,cfg,token,post_id)
+                      await page.close()
+                  await browser.close()
+              print('READ ONLY: no login, RSS.app access, GitHub Pages deploy, Blogger edits, saved state, triggers or notifications.',flush=True)
+              print('STOP: require validated autonomous new-post discovery, reliable paired timestamps and history dedupe before cutover.',flush=True)
+          asyncio.run(main())
+          PY
