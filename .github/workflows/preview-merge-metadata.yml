@@ -1,0 +1,73 @@
+name: PREVIEW Merge Facebook metadata and discovery (read-only)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check post-scoped metadata and new-post discovery
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html, re, urllib.request, urllib.parse
+          from html.parser import HTMLParser
+          class Meta(HTMLParser):
+            def __init__(self):
+              super().__init__(); self.meta=[]; self.links=[]
+            def handle_starttag(self,tag,attrs):
+              d=dict(attrs)
+              if tag=='meta':self.meta.append(d)
+              if tag=='a' and d.get('href'): self.links.append(d['href'])
+          G={
+            'merge-county':('MergeCounty','mergetown.onelink.me','MBXW',[
+              ('2026-11-27','2qt1izbb','pfbid02YL3PauevojkwdUSv7kgLUb8qtXWv63RTc6MXFZywMSViivPGfyA7RCu5b212pwrXl'),
+              ('2026-11-25','decq8nbt','pfbid02SzDL1B7QrxHjCNfRs6nW3sPxZinaPE8uEkQRXhKRmA2LLWDun6QX11Xoq1Bt6dNJl')]),
+            'merge-fables':('MergeFables','mergemyth.onelink.me','JgdG',[
+              ('2026-11-27','o8yd50xv','pfbid0tTia14BQND4HLd7TMeY633QSJrPYf3iEsLL89KKsyAcVPC2Ex2h5174vCtQHY9aml'),
+              ('2026-11-25','2jb3l8fb','pfbid025TWDadqE3SAdsHFi83mK1HuqegLBeFqWmf399wphcJoQfFvVp4DeXF5ft7tonB3zl')])
+          }
+          def fetch(url):
+            req=urllib.request.Request(url, headers={'User-Agent':'Mozilla/5.0 (compatible; BDC-metadata-preview/1.0)','Accept':'text/html'})
+            try:
+              with urllib.request.urlopen(req,timeout=22) as r:
+                return r.status, r.url, r.read(2100000).decode('utf-8','replace')
+            except Exception as ex:return 'ERROR',url,str(type(ex).__name__)
+          def dec(v):
+            for _ in range(3): v=html.unescape(v.replace('\\/','/').replace('\\u002F','/'))
+            return v
+          def meta_one(m,k):
+            vals=[dec(t.get('content','')) for t in m if t.get('property')==k or t.get('name')==k]
+            return vals[0] if vals else ''
+          for name,(page,host,code,examples) in G.items():
+            print('GAME',name,flush=True)
+            for day,token,pid in examples:
+              u=f'https://www.facebook.com/{page}/posts/{pid}'
+              status,final,body=fetch(u);p=Meta();p.feed(body)
+              og_url=meta_one(p.meta,'og:url'); og_desc=meta_one(p.meta,'og:description')
+              og_title=meta_one(p.meta,'og:title')
+              datefields={k:meta_one(p.meta,k) for k in ('article:published_time','article:modified_time','datePublished','publish_date','date')}
+              own=re.compile(r'https://'+re.escape(host)+r'/'+re.escape(code)+r'/([A-Za-z0-9_-]{3,110})',re.I)
+              desc_tokens=sorted(set(z.lower() for z in own.findall(og_desc)))
+              canonical_match=pid.lower() in og_url.lower()
+              target_only=desc_tokens==[token.lower()]
+              print('SCOPED_POST',name,day,token,'http='+str(status),
+                'canonical_matches='+str(canonical_match),'og_description_tokens='+str(desc_tokens),
+                'exact_single_token='+str(target_only),'og_title_present='+str(bool(og_title)),
+                'date_meta='+str({k:v for k,v in datefields.items() if v}),flush=True)
+            status,final,body=fetch(f'https://www.facebook.com/{page}/posts/')
+            p=Meta();p.feed(body)
+            hrefs=[dec(x) for x in p.links]
+            postids=set(re.findall(r'pfbid[A-Za-z0-9]+', '\n'.join(hrefs)))
+            rawids=set(re.findall(r'pfbid[A-Za-z0-9]+',dec(body)))
+            own=re.compile(r'https://'+re.escape(host)+r'/'+re.escape(code)+r'/([A-Za-z0-9_-]{3,110})',re.I)
+            candidates=sorted(set(own.findall(dec(body))))
+            print('DISCOVERY',name,'http='+str(status),'post_ids_in_anchor_hrefs='+str(len(postids)),
+              'post_ids_anywhere='+str(len(rawids)), 'game_reward_tokens_anywhere='+str(len(candidates)),
+              'known_anchor_ids='+str([pid in postids for _,_,pid in examples]),
+              'known_anywhere_ids='+str([pid in rawids for _,_,pid in examples]),flush=True)
+          print('READ ONLY. Facebook HTML untrusted; no date guessing. No RSS.app, GitHub Pages deployment, Blogger edits, triggers, settings, alerts.')
+          print('STOP: Meta and discovery audit alone do not authorize cutover.')
+          PY
