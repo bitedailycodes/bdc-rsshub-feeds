@@ -1,0 +1,50 @@
+name: Publish Klondike RSS
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: klondike-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start temporary RSSHub
+        run: |
+          docker run -d --name rsshub -p 1200:1200 \
+            -e REQUEST_MAX_RESPONSE_SIZE=33554432 \
+            diygod/rsshub:latest
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 3 http://localhost:1200/ >/dev/null; then ready=1; break; fi
+            sleep 4
+          done
+          test "$ready" = 1
+      - name: Fetch official Facebook Reels RSS
+        run: |
+          curl -fsSL --retry 2 --retry-delay 4 --max-time 100 \
+            http://localhost:1200/facebook/reels/KlondikeAdventuresGame \
+            -o reels.xml
+      - name: Validate gift URLs and build minimal RSS
+        run: python3 scripts/build_klondike_feed.py reels.xml
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - name: Publish to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
