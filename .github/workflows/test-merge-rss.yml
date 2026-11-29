@@ -1,0 +1,32 @@
+name: PREVIEW Merge Facebook RSS (no Pages deploy)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start temporary RSSHub
+        run: |
+          docker run -d --name rsshub -p 1200:1200 -e REQUEST_MAX_RESPONSE_SIZE=33554432 diygod/rsshub:latest
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 3 http://localhost:1200/ >/dev/null; then ready=1; break; fi
+            sleep 4
+          done
+          test "$ready" = 1
+      - name: Fetch official Merge County and Merge Fables Reels
+        run: |
+          mkdir -p feeds
+          curl -fsSL --retry 2 --retry-delay 4 --max-time 100 http://localhost:1200/facebook/reels/MergeCounty -o feeds/merge-county.xml
+          curl -fsSL --retry 2 --retry-delay 4 --max-time 100 http://localhost:1200/facebook/reels/MergeFables -o feeds/merge-fables.xml
+      - name: Validate and generate preview feeds only
+        run: python3 scripts/build_merge_feeds.py --strict
+      - uses: actions/upload-artifact@v4
+        with:
+          name: merge-rss-preview-only
+          path: site/*.xml
+          retention-days: 3
