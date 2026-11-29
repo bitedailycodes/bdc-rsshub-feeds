@@ -1,0 +1,63 @@
+
+name: Test RSSHub Facebook
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Start RSSHub
+        run: |
+          docker run -d --name rsshub \
+            -p 1200:1200 \
+            -e REQUEST_MAX_RESPONSE_SIZE=33554432 \
+            diygod/rsshub:latest
+
+          for i in $(seq 1 24); do
+            if curl -fsS --max-time 3 \
+              http://localhost:1200/ >/dev/null; then
+              break
+            fi
+            sleep 5
+          done
+
+      - name: Test Facebook feeds
+        shell: bash
+        run: |
+          mkdir -p feeds
+          success=0
+
+          for route in page reels; do
+            echo "Testing Facebook $route"
+
+            code=$(curl -sSL --max-time 100 \
+              -o "feeds/$route.xml" \
+              -w "%{http_code}" \
+              "http://localhost:1200/facebook/$route/KlondikeAdventuresGame") || code="failed"
+
+            echo "HTTP status: $code"
+
+            if [ "$code" = "200" ] && \
+               grep -q "<rss" "feeds/$route.xml"; then
+              echo "RSS FOUND: $route"
+              success=1
+            else
+              echo "Route failed: $route"
+              head -c 350 "feeds/$route.xml" || true
+              echo
+            fi
+          done
+
+          test "$success" -eq 1
+
+      - name: Save test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsshub-test
+          path: feeds/
+          if-no-files-found: warn
