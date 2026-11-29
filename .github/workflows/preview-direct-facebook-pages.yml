@@ -1,0 +1,97 @@
+name: PREVIEW Direct Facebook Page Posts (read-only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Inspect known official posts and latest public Page posts
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          # URLs copied from the owner's RSS.app snapshot (29 Nov 2026).
+          # Do not use RSS.app as input here: this checks direct Facebook access.
+          games = {
+              'merge-county': {
+                  'page': 'MergeCounty',
+                  'host': 'mergetown.onelink.me',
+                  'token': '2qt1izbb',
+                  'post': 'https://m.facebook.com/MergeCounty/posts/pfbid02YL3PauevojkwdUSv7kgLUb8qtXWv63RTc6MXFZywMSViivPGfyA7RCu5b212pwrXl',
+              },
+              'merge-fables': {
+                  'page': 'MergeFables',
+                  'host': 'mergemyth.onelink.me',
+                  'token': 'o8yd50xv',
+                  'post': 'https://m.facebook.com/MergeFables/posts/pfbid0tTia14BQND4HLd7TMeY633QSJrPYf3iEsLL89KKsyAcVPC2Ex2h5174vCtQHY9aml',
+              },
+          }
+
+          def fetch(url):
+              # Ordinary anonymous public request: no cookies, passwords,
+              # proxies, login, or access-control bypass.
+              req = urllib.request.Request(url, headers={
+                  'User-Agent': 'Mozilla/5.0 (compatible; RSS-diagnostic/1.0)',
+                  'Accept': 'text/html,application/xhtml+xml',
+              })
+              try:
+                  with urllib.request.urlopen(req, timeout=18) as response:
+                      data = response.read(1_500_000).decode('utf-8', 'replace')
+                      return response.status, response.url, data
+              except urllib.error.HTTPError as e:
+                  return e.code, e.geturl(), ''
+              except Exception as e:
+                  return 'NETWORK_ERROR', url, str(type(e).__name__)
+
+          page_hits = 0
+          known_hits = 0
+          for name, cfg in games.items():
+              post = cfg['post']
+              checks = [
+                  ('KNOWN_MOBILE_POST', post),
+                  ('KNOWN_WWW_POST', post.replace('m.facebook.com', 'www.facebook.com')),
+                  ('PAGE_POST_LIST', 'https://www.facebook.com/' + cfg['page'] + '/posts/'),
+                  ('PAGE_TIMELINE', 'https://www.facebook.com/' + cfg['page'] + '/'),
+              ]
+              target = re.compile(r'https://'+re.escape(cfg['host'])+r'/[A-Za-z0-9_-]{3,36}/[A-Za-z0-9_-]{3,110}', re.I)
+              for label, url in checks:
+                  status, final, body = fetch(url)
+                  decoded = body.replace('\\/', '/')
+                  for _ in range(3):
+                      decoded = html.unescape(decoded)
+                  links = sorted(set(target.findall(decoded)))
+                  has_expected = any(cfg['token'] in link for link in links)
+                  logged_in = any(x in final.lower() for x in ['/login', '/checkpoint', '/recover'])
+                  print('AUDIT', name, label, 'HTTP='+str(status),
+                        'LOGIN_WALL='+str(logged_in), 'bytes='+str(len(body)),
+                        'reward_urls='+str(len(links)), 'known_reward_visible='+str(has_expected),
+                        'final_host='+str(urllib.parse.urlparse(final).hostname), flush=True)
+                  for link in links[:3]:
+                      print('FOUND_LINK', name, label, link, flush=True)
+                  if label.startswith('KNOWN_') and has_expected and not logged_in:
+                      known_hits += 1
+                  if label.startswith('PAGE_') and links and not logged_in:
+                      page_hits += 1
+          print('SUMMARY known_post_access_checks='+str(known_hits),
+                'page_discovery_checks='+str(page_hits))
+          print('READ_ONLY: No RSS.app read, no Github Pages deployment, no Blogger change, no alerts')
+          if not known_hits:
+              print('RESULT: Direct anonymous Facebook posts inaccessible from this runner. STOP; do not migrate to this source.')
+              sys.exit(2)
+          if not page_hits:
+              print('RESULT: Known post readable, but automatic discovery of new Page posts unproven. STOP.')
+              sys.exit(3)
+          print('RESULT: Candidate public extraction possible; still require freshness and dedupe tests before cutover.')
+          PY
