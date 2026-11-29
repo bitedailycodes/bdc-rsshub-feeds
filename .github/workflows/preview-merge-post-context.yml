@@ -1,0 +1,104 @@
+name: PREVIEW Merge Facebook post context (read-only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch and inspect public Facebook post contexts
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import html
+          import re
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+
+          # Grounded in owner-supplied RSS.app exports (Nov 29, 2026).
+          # These reference URLs are for validation only, not a reward feed.
+          GAMES = {
+            'merge-county': {
+              'page': 'MergeCounty',
+              'domain': 'mergetown.onelink.me',
+              'campaign': 'MBXW',
+              'examples': [
+                ('2qt1izbb', '2026-11-27', 'pfbid02YL3PauevojkwdUSv7kgLUb8qtXWv63RTc6MXFZywMSViivPGfyA7RCu5b212pwrXl'),
+                ('decq8nbt', '2026-11-25', 'pfbid02SzDL1B7QrxHjCNfRs6nW3sPxZinaPE8uEkQRXhKRmA2LLWDun6QX11Xoq1Bt6dNJl'),
+              ],
+            },
+            'merge-fables': {
+              'page': 'MergeFables',
+              'domain': 'mergemyth.onelink.me',
+              'campaign': 'JgdG',
+              'examples': [
+                ('o8yd50xv', '2026-11-27', 'pfbid0tTia14BQND4HLd7TMeY633QSJrPYf3iEsLL89KKsyAcVPC2Ex2h5174vCtQHY9aml'),
+                ('2jb3l8fb', '2026-11-25', 'pfbid025TWDadqE3SAdsHFi83mK1HuqegLBeFqWmf399wphcJoQfFvVp4DeXF5ft7tonB3zl'),
+              ],
+            },
+          }
+
+          def fetch(url):
+            req = urllib.request.Request(url, headers={
+              'User-Agent': 'Mozilla/5.0 (compatible; BDC-context-audit/1.0)',
+              'Accept': 'text/html,application/xhtml+xml',
+            })
+            try:
+              with urllib.request.urlopen(req, timeout=25) as resp:
+                return resp.status, resp.url, resp.read(2_000_000).decode('utf-8','replace')
+            except Exception as exc:
+              return 'ERROR', url, type(exc).__name__
+
+          def variants(s):
+            vals=[s]
+            for _ in range(3):
+              s=html.unescape(s.replace('\\/', '/').replace('\\u002F','/').replace('\\u002f','/'))
+              vals.append(s)
+            return vals[-1]
+
+          checks=0; visible=0; page_ok=0
+          for key,cfg in GAMES.items():
+            print('GAME',key,flush=True)
+            # Validate individually scoped known post pages; no assumptions from page-global links.
+            for token, source_day, post_id in cfg['examples']:
+              url=f"https://www.facebook.com/{cfg['page']}/posts/{post_id}"
+              status, final, body=fetch(url)
+              page=variants(body)
+              wrong_login=any(p in urllib.parse.urlparse(final).path.lower() for p in ['/login','/checkpoint','/recover'])
+              own_pattern=re.compile(r'https://'+re.escape(cfg['domain'])+r'/'+re.escape(cfg['campaign'])+r'/([A-Za-z0-9_-]{3,110})', re.I)
+              own={m.group(1).lower() for m in own_pattern.finditer(page)}
+              has_token=token.lower() in own
+              # Extract limited diagnostic context without publishing it or scraping user data.
+              marker=re.search(re.escape(token),page,re.I)
+              snippet=''
+              if marker:
+                chunk=page[max(0,marker.start()-140):marker.end()+140]
+                chunk=re.sub(r'https?://[^\s"<>]+','[URL]',chunk)
+                chunk=re.sub(r'[^ -~]',' ',chunk)
+                snippet=re.sub(r'\s+',' ',chunk)[:220]
+              print('KNOWN_POST',key,source_day,token,'http='+str(status),'login='+str(wrong_login),
+                    'matched='+str(has_token),'other_game_rewards='+str(max(0,len(own)-int(has_token))),
+                    'post_id_visible='+str(post_id in page),'html_bytes='+str(len(body)),
+                    'note=global_HTML_may_contain_related_posts',flush=True)
+              if snippet:
+                print('TOKEN_CONTEXT',key,token,snippet,flush=True)
+              checks+=1
+              if status==200 and not wrong_login and has_token: visible+=1
+            # Check only whether PAGE LIST contains 2 known post URLs, not new discoveries.
+            status,final,body=fetch('https://www.facebook.com/'+cfg['page']+'/posts/')
+            page=variants(body)
+            if status==200: page_ok+=1
+            matches=[(tok, day, (pid in page), (tok in page.lower())) for tok,day,pid in cfg['examples']]
+            print('PAGE_DISCOVERY',key,'http='+str(status),'known_post_and_token_presence='+str(matches),
+                  'html_bytes='+str(len(body)),flush=True)
+          print('SUMMARY known_posts_with_expected_token='+str(visible)+'/'+str(checks),
+                'page_lists_http200='+str(page_ok)+'/2',flush=True)
+          print('READ ONLY. No RSS.app access, Pages deployment, Blogger writes, property edits, triggers or notifications.')
+          print('NOTE: A token found anywhere in HTML is not proof of its post/date association. Do NOT activate cutovers from this test.')
+          PY
